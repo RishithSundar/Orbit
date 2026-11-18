@@ -13,170 +13,192 @@ import {
 import { supabase } from './supabase';
 
 /**
+ * Safely defer an interaction without crashing the bot if it timed out (10062)
+ */
+async function safeDefer(interaction: ChatInputCommandInteraction | ButtonInteraction): Promise<boolean> {
+  if (interaction.deferred || interaction.replied) return true;
+  try {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    return true;
+  } catch (err) {
+    console.warn('⚠️ Interaction expired or already handled before deferring:', err);
+    return false;
+  }
+}
+
+/**
+ * Verify if a thread was created by Orbit before fallback-deleting it
+ */
+function isOrbitThread(channel: unknown, botId?: string): channel is ThreadChannel {
+  if (!channel || typeof channel !== 'object' || !('isThread' in channel)) return false;
+  const thread = channel as ThreadChannel;
+  const isValidName = thread.name === 'yourchat' || thread.name === 'Orbit Chat';
+  return thread.isThread() && isValidName && (!botId || thread.ownerId === botId);
+}
+
+/**
  * Handle user joining the queue or starting a match
  */
-export async function handleJoin(interaction: ChatInputCommandInteraction | ButtonInteraction) {
-  // 1. IMMEDIATELY defer if it hasn't been deferred yet!
-  if (!interaction.deferred && !interaction.replied) {
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-  }
+export async function handleJoin(interaction: ChatInputCommandInteraction | ButtonInteraction, skipExistingCheck = false) {
+  const deferred = await safeDefer(interaction);
+  if (!deferred) return;
 
   const userId = interaction.user.id;
+  const currentChannel = interaction.channel;
+  const parentChannel = (currentChannel?.isThread() ? currentChannel.parent : currentChannel) as TextChannel | null;
 
-  // 2. Check if user is already in a session
-  const { data: existingSession } = await supabase
-    .from('active_sessions')
-    .select('*')
-    .eq('user_id', userId)
-    .maybeSingle();
+  if (!parentChannel || parentChannel.type !== ChannelType.GuildText) {
+    await interaction.editReply({
+      content: '❌ Matchmaking can only be started inside a standard server text channel.',
+    });
+    return;
+  }
 
-  if (existingSession) {
-    let threadExists = true;
-    try {
-      const thread = await interaction.client.channels.fetch(existingSession.thread_id);
-      if (!thread) threadExists = false;
-    } catch {
-      threadExists = false;
-    }
+  // 1. Check if the user is already in an active session
+  if (!skipExistingCheck) {
+    const { data: existingSession } = await supabase
+      .from('active_sessions')
+      .select('thread_id')
+      .eq('user_id', userId)
+      .maybeSingle();
 
-    if (!threadExists) {
-      await supabase.from('active_sessions').delete().eq('user_id', userId);
-    } else {
-      await interaction.editReply({
-        content: 'You are already in an active chat room. Use /leave to leave the chat.',
-      });
-      return;
+    if (existingSession) {
+      const existingThread = interaction.client.channels.cache.get(existingSession.thread_id) ||
+        await interaction.client.channels.fetch(existingSession.thread_id).catch(() => null);
+
+      if (existingThread) {
+        await interaction.editReply({
+          content: `You are already in a chatroom! 👉 <#${existingSession.thread_id}>\nUse \`/exit\` to leave it before starting a new one.`,
+        });
+        return;
+      } else {
+        // Stale DB record (thread was manually deleted); clean it up before continuing
+        await supabase.from('active_sessions').delete().eq('user_id', userId);
+      }
     }
   }
 
-  // 3. Check for waiting users in queue
-  const { data: waitingUser, error: searchError } = await supabase
+  // 2. Look for the oldest waiting user in the queue
+  const { data: waitingUser } = await supabase
     .from('active_sessions')
-    .select('*')
+    .select('user_id, thread_id')
     .eq('status', 'WAITING')
     .neq('user_id', userId)
     .order('created_at', { ascending: true })
     .limit(1)
     .maybeSingle();
 
-  if (searchError) {
-    console.error('❌ Supabase Search Error:', searchError);
-  }
-
-  // Safely get the parent text channel
-  const currentChannel = interaction.channel;
-  const parentChannel = (currentChannel?.isThread() ? currentChannel.parent : currentChannel) as TextChannel;
-
   if (waitingUser) {
-    // --- MATCH FOUND ---
     const threadId = waitingUser.thread_id;
     const partnerId = waitingUser.user_id;
 
-    let thread = null;
-    try {
-      thread = await interaction.client.channels.fetch(threadId) as ThreadChannel;
-    } catch (err) {
-      console.error('❌ Failed to fetch thread:', err);
+    let thread = interaction.client.channels.cache.get(threadId) as ThreadChannel | undefined;
+    if (!thread) {
+      thread = (await interaction.client.channels.fetch(threadId).catch(() => null)) as ThreadChannel | undefined;
     }
 
     if (thread) {
-      // Update partner's session state
-      await supabase
+      // Atomic claim: only match if the partner is STILL in 'WAITING' status
+      const { data: claimedPartner } = await supabase
         .from('active_sessions')
-        .update({ status: 'MATCHED', partner_id: userId })
-        .eq('user_id', partnerId);
+        .update({ 
+          partner_id: userId, 
+          status: 'MATCHED',
+          created_at: new Date().toISOString()
+        })
+        .eq('user_id', partnerId)
+        .eq('status', 'WAITING')
+        .select('user_id')
+        .maybeSingle();
 
-      // Insert new user's session state
-      await supabase.from('active_sessions').insert({
-        user_id: userId,
-        thread_id: threadId,
-        partner_id: partnerId,
-        status: 'MATCHED',
-      });
+      if (claimedPartner) {
+        await Promise.all([
+          supabase.from('active_sessions').upsert({
+            user_id: userId,
+            thread_id: threadId,
+            partner_id: partnerId,
+            status: 'MATCHED',
+            created_at: new Date().toISOString(),
+          }),
+          thread.send(`Match found! 🎉 <@${partnerId}> and <@${userId}>, you're up. Say hi!`),
+          interaction.editReply({ content: `Match found! Dropping you into your private chat thread: <#${threadId}>` })
+        ]);
 
-      // CLEANUP: Try to find and delete the old "please wait" message from the queue user
-      try {
-        const messages = await thread.messages.fetch({ limit: 10 });
-        const waitMessage = messages.find(m => m.author.id === interaction.client.user?.id && m.content.includes('please wait'));
-        if (waitMessage) {
-          await waitMessage.delete();
-        }
-      } catch (err) {
-        console.error('Could not delete waiting message:', err);
+        // Clean up the initial "Looking for a match..." message
+        thread.messages.fetch({ limit: 5 }).then(messages => {
+          const waitMessage = messages.find(
+            m => m.author.id === interaction.client.user?.id && m.content.includes('hang tight')
+          );
+          if (waitMessage) waitMessage.delete().catch(() => {});
+        }).catch(() => {});
+
+        return;
       }
-
-      // Send matched notification
-      await thread.send(`Hey 👋 <@${partnerId}> and <@${userId}> you've been matched! Start chatting here. 💬`);
-
-      await interaction.editReply({ content: 'Match found! You have been added to your chat thread.' });
     } else {
-      // Clean up invalid session and retry
+      // Waiting user's thread was manually deleted; wipe their stale row and fall through to create a new thread
       await supabase.from('active_sessions').delete().eq('user_id', partnerId);
-      await interaction.editReply({ content: 'Match error occurred. Please try again.' });
     }
-
-  } else {
-    // --- NO MATCH FOUND: CREATE QUEUE THREAD ---
-    const thread = await parentChannel.threads.create({
-      name: 'Your Chat',
-      type: ChannelType.PrivateThread,
-      invitable: false,
-    });
-
-    // Record session in Supabase
-    const { error: insertError } = await supabase.from('active_sessions').insert({
-      user_id: userId,
-      thread_id: thread.id,
-      status: 'WAITING',
-    });
-
-    if (insertError) {
-      console.error('❌ Supabase Insert Error:', insertError);
-    }
-
-    // Send waiting message inside thread
-    await thread.send(`Hey 👋 <@${userId}> please wait, we are looking for a match. 👀`);
-
-    await interaction.editReply({ content: 'Started searching for a match. Check your private thread.' });
   }
+
+  // 3. No valid waiting user found — create a new private waiting thread named "yourchat"
+  const newThread = await parentChannel.threads.create({
+    name: 'yourchat',
+    type: ChannelType.PrivateThread,
+    invitable: false,
+    autoArchiveDuration: 1440, // 24 Hours
+  });
+
+  await Promise.all([
+    supabase.from('active_sessions').upsert({
+      user_id: userId,
+      thread_id: newThread.id,
+      partner_id: null,
+      status: 'WAITING',
+      created_at: new Date().toISOString(),
+    }),
+    newThread.send(`Looking for a match... 👀 <@${userId}>, hang tight!`),
+    interaction.editReply({ content: `Started searching! Check your private thread: <#${newThread.id}>` })
+  ]);
 }
 
 /**
  * Handle user leaving a chat session
  */
 export async function handleLeave(interaction: ChatInputCommandInteraction) {
+  const deferred = await safeDefer(interaction);
+  if (!deferred) return;
+
   const userId = interaction.user.id;
   const currentChannel = interaction.channel;
 
   const { data: session } = await supabase
     .from('active_sessions')
-    .select('*')
+    .select('thread_id')
     .eq('user_id', userId)
     .maybeSingle();
 
   if (!session) {
-    if (currentChannel?.isThread()) {
-      await interaction.reply({ content: 'Cleaning up old thread...', flags: MessageFlags.Ephemeral });
-      await currentChannel.delete();
+    if (isOrbitThread(currentChannel, interaction.client.user?.id)) {
+      await supabase.from('active_sessions').delete().eq('thread_id', currentChannel.id);
+      await interaction.editReply({ content: 'Cleaning up the chat...' });
+      currentChannel.delete('Orbit fallback cleanup.').catch(() => {});
       return;
     }
-    return interaction.reply({
-      content: 'You are not in an active chat room.',
-      flags: MessageFlags.Ephemeral,
-    });
+    await interaction.editReply({ content: 'You aren\'t in an active chat right now.' });
+    return;
   }
 
   const threadId = session.thread_id;
-  await supabase.from('active_sessions').delete().eq('thread_id', threadId);
-  await interaction.reply({ content: 'You left the chat. Deleting thread...', flags: MessageFlags.Ephemeral });
 
-  try {
-    const thread = await interaction.client.channels.fetch(threadId);
-    if (thread) {
-      await thread.delete();
-    }
-  } catch (err) {
-    console.error('Failed to delete thread:', err);
+  await Promise.all([
+    supabase.from('active_sessions').delete().eq('thread_id', threadId),
+    interaction.editReply({ content: 'You left the chat. Closing this thread... 👋' })
+  ]);
+
+  const thread = interaction.client.channels.cache.get(threadId) || 
+    await interaction.client.channels.fetch(threadId).catch(() => null);
+  if (thread) {
+    thread.delete('User exited chat.').catch(() => {});
   }
 }
 
@@ -184,38 +206,34 @@ export async function handleLeave(interaction: ChatInputCommandInteraction) {
  * Handle user resetting and looking for a new match
  */
 export async function handleNew(interaction: ChatInputCommandInteraction) {
-  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const deferred = await safeDefer(interaction);
+  if (!deferred) return;
+
   const userId = interaction.user.id;
   const currentChannel = interaction.channel;
-  let oldThreadId = null;
 
   const { data: session } = await supabase
     .from('active_sessions')
-    .select('*')
+    .select('thread_id')
     .eq('user_id', userId)
     .maybeSingle();
 
-  if (session) {
-    oldThreadId = session.thread_id;
+  const fallbackThreadId = isOrbitThread(currentChannel, interaction.client.user?.id) ? currentChannel.id : null;
+  const oldThreadId = session?.thread_id || fallbackThreadId;
+
+  if (oldThreadId) {
     await supabase.from('active_sessions').delete().eq('thread_id', oldThreadId);
   } else {
     await supabase.from('active_sessions').delete().eq('user_id', userId);
   }
 
-  if (currentChannel?.isThread()) {
-    oldThreadId = currentChannel.id;
-  }
-
-  await handleJoin(interaction);
+  await handleJoin(interaction, true);
 
   if (oldThreadId) {
-    try {
-      const oldThread = await interaction.client.channels.fetch(oldThreadId);
-      if (oldThread) {
-        await oldThread.delete();
-      }
-    } catch (err) {
-      console.error('Failed to delete old thread during /new:', err);
+    const oldThread = interaction.client.channels.cache.get(oldThreadId) || 
+      await interaction.client.channels.fetch(oldThreadId).catch(() => null);
+    if (oldThread) {
+      oldThread.delete('User skipped to next match.').catch(() => {});
     }
   }
 }
@@ -225,22 +243,109 @@ export async function handleNew(interaction: ChatInputCommandInteraction) {
  */
 export async function handleSetup(interaction: ChatInputCommandInteraction) {
   const embed = new EmbedBuilder()
-    .setTitle('Chitchat')
+    .setTitle('Orbit 🪐')
     .setDescription(
-      '**Chat with strangers**\n' +
-      '• Start a private chat with a stranger inside or outside this server.\n' +
-      '• Use `/leave` to leave the chat or use `/new` to start a new chat.\n' +
-      '• Please be respectful to others.'
+      '**Meet someone new!**\n' +
+      '• Click the button below to start a private chat with a random person.\n' +
+      '• Use `/next` to skip to someone else.\n' +
+      '• Use `/exit` when you want to leave the chat entirely.\n' +
+      '• Use `/report` if someone is being inappropriate.\n' +
+      '• Type `#yourchat` in any channel if you lose track of your active thread.\n' +
+      '• Inactive chats automatically close after 6 hours if nobody sends a message.\n' + 
+      '• Keep it chill and be respectful to others! ✌️'
     )
-    .setColor('#5865F2');
+    .setColor('#FF7A7A');
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId('btn_chat_random')
-      .setLabel('Chat with random person')
-      .setEmoji('💬')
-      .setStyle(ButtonStyle.Primary)
+      .setLabel('Start chatting')
+      .setEmoji('🚀')
+      .setStyle(ButtonStyle.Danger)
   );
 
   await interaction.reply({ embeds: [embed], components: [row] });
+}
+
+/**
+ * Handle reporting a chat partner and closing the session
+ */
+export async function handleReport(interaction: ChatInputCommandInteraction) {
+  const deferred = await safeDefer(interaction);
+  if (!deferred) return;
+
+  const userId = interaction.user.id;
+  const reason = interaction.options.getString('reason', true);
+
+  const { data: session } = await supabase
+    .from('active_sessions')
+    .select('*')
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  if (!session || session.status !== 'MATCHED' || !session.partner_id) {
+    await interaction.editReply({
+      content: 'You can only use `/report` while you are actively matched with someone.',
+    });
+    return;
+  }
+
+  const partnerId = session.partner_id;
+  const threadId = session.thread_id;
+
+  const thread = (interaction.client.channels.cache.get(threadId) || 
+    await interaction.client.channels.fetch(threadId).catch(() => null)) as ThreadChannel | null;
+
+  let chatLog = 'No messages found.';
+  if (thread) {
+    try {
+      const messages = await thread.messages.fetch({ limit: 25 });
+      chatLog = messages
+        .reverse()
+        .filter(m => !m.author.bot)
+        .map(m => `${m.author.username}: ${m.content.replace(/`/g, "'")}`)
+        .join('\n') || 'No user messages sent.';
+    } catch {
+      chatLog = 'Could not fetch message history.';
+    }
+  }
+
+  await Promise.all([
+    supabase.from('reports').insert({
+      reporter_id: userId,
+      reported_partner_id: partnerId,
+      thread_id: threadId,
+      reason: reason,
+    }).then(({ error }) => {
+      if (error) console.warn('⚠️ Report not saved to DB:', error.message);
+    }),
+    supabase.from('active_sessions').delete().eq('thread_id', threadId),
+    interaction.editReply({
+      content: '🚨 **Report submitted.** Thank you for keeping Orbit safe! Closing this chat now...',
+    })
+  ]);
+
+  if (process.env.REPORT_CHANNEL_ID) {
+    const modChannel = (interaction.client.channels.cache.get(process.env.REPORT_CHANNEL_ID) ||
+      await interaction.client.channels.fetch(process.env.REPORT_CHANNEL_ID).catch(() => null)) as TextChannel | null;
+
+    if (modChannel) {
+      const reportEmbed = new EmbedBuilder()
+        .setTitle('🚨 New Orbit Chat Report')
+        .setColor('#FF0000')
+        .addFields(
+          { name: 'Reporter', value: `<@${userId}> (\`${userId}\`)`, inline: true },
+          { name: 'Reported User', value: `<@${partnerId}> (\`${partnerId}\`)`, inline: true },
+          { name: 'Reason', value: reason },
+          { name: 'Recent Chat Log', value: `\`\`\`\n${chatLog.slice(0, 1000)}\n\`\`\`` }
+        )
+        .setTimestamp();
+
+      modChannel.send({ embeds: [reportEmbed] }).catch(() => {});
+    }
+  }
+
+  if (thread) {
+    thread.delete('Closed due to user report.').catch(() => {});
+  }
 }

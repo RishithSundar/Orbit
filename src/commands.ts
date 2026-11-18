@@ -1,4 +1,9 @@
-import { REST, Routes, SlashCommandBuilder } from 'discord.js';
+import { 
+  REST, 
+  Routes, 
+  SlashCommandBuilder, 
+  PermissionFlagsBits 
+} from 'discord.js';
 import dotenv from 'dotenv';
 
 dotenv.config();
@@ -6,19 +11,35 @@ dotenv.config();
 export const commands = [
   new SlashCommandBuilder()
     .setName('setup')
-    .setDescription('start text chat that acts similar to /join.'),
+    .setDescription('Post the Orbit matchmaking panel in this channel (Admin only).')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .setDMPermission(false),
 
   new SlashCommandBuilder()
     .setName('join')
-    .setDescription('add the user to the matchmaking queue.'),
+    .setDescription('Join the matchmaking queue to find a chat partner.')
+    .setDMPermission(false),
 
   new SlashCommandBuilder()
-    .setName('leave')
-    .setDescription('leave the thread chat room / thread.'),
+    .setName('exit')
+    .setDescription('Leave your current chat room and close the thread.')
+    .setDMPermission(false),
 
   new SlashCommandBuilder()
-    .setName('new')
-    .setDescription('leave the current chat room / thread and start a new one (join + leave).'),
+    .setName('next')
+    .setDescription('Leave your current chat and immediately search for a new match.')
+    .setDMPermission(false),
+
+  new SlashCommandBuilder()
+    .setName('report')
+    .setDescription('Report your current chat partner and close the chat.')
+    .setDMPermission(false)
+    .addStringOption(option =>
+      option
+        .setName('reason')
+        .setDescription('Why are you reporting this user?')
+        .setRequired(true)
+    ),
 ].map(cmd => cmd.toJSON());
 
 export async function registerCommands() {
